@@ -59,15 +59,10 @@ pub fn post_json_text(url: &str, body: &Value) -> Result<String, AiError> {
     finish(agent().post(url).send_json(body))
 }
 
-/// A JSON request with custom headers that accepts any 2xx response without requiring JSON.
-pub fn post_json_empty(url: &str, headers: &[(&str, &str)], body: &Value) -> Result<(), AiError> {
-    let mut req = agent().post(url);
-    for (k, v) in headers {
-        req = req.header(*k, *v);
-    }
-    let mut resp = req
-        .send_json(body)
-        .map_err(|e| AiError::Network(e.to_string()))?;
+fn finish_empty(
+    result: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+) -> Result<(), AiError> {
+    let mut resp = result.map_err(|e| AiError::Network(e.to_string()))?;
     let status = resp.status().as_u16();
     if (200..300).contains(&status) {
         Ok(())
@@ -83,6 +78,33 @@ pub fn post_json_empty(url: &str, headers: &[(&str, &str)], body: &Value) -> Res
             body: body.chars().take(BODY_SNIPPET).collect(),
         })
     }
+}
+
+/// A JSON request with custom headers that accepts any 2xx response without requiring JSON.
+pub fn post_json_empty(url: &str, headers: &[(&str, &str)], body: &Value) -> Result<(), AiError> {
+    let mut req = agent().post(url);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    finish_empty(req.send_json(body))
+}
+
+/// Uploads one file as `multipart/form-data` with custom headers and accepts any 2xx response.
+pub fn post_multipart_empty(
+    url: &str,
+    headers: &[(&str, &str)],
+    fields: &[(&str, &str)],
+    file: (&str, &str, &str, &[u8]),
+) -> Result<(), AiError> {
+    let boundary = "----glossplay-7d1c5e0a93b44f2e";
+    let body = build_multipart_body(boundary, fields, file);
+    let mut req = agent()
+        .post(url)
+        .header("Content-Type", &format!("multipart/form-data; boundary={boundary}"));
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    finish_empty(req.send(&body))
 }
 
 pub fn post_form(url: &str, form: &[(&str, &str)]) -> Result<Value, AiError> {
@@ -238,15 +260,12 @@ pub fn redirect_target(url: &str) -> Result<Option<String>, AiError> {
     }
 }
 
-/// Uploads one file as `multipart/form-data`, with plain text fields next to it.
-pub fn post_file(
-    url: &str,
-    field: &str,
-    file_name: &str,
-    content: &[u8],
+fn build_multipart_body(
+    boundary: &str,
     fields: &[(&str, &str)],
-) -> Result<Value, AiError> {
-    let boundary = "----glossplay-7d1c5e0a93b44f2e";
+    file: (&str, &str, &str, &[u8]),
+) -> Vec<u8> {
+    let (field, file_name, content_type, content) = file;
     let mut body = Vec::with_capacity(content.len() + 512);
     for (name, value) in fields {
         body.extend_from_slice(
@@ -258,13 +277,30 @@ pub fn post_file(
     }
     body.extend_from_slice(
         format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{}\"\r\nContent-Type: application/x-bittorrent\r\n\r\n",
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{}\"\r\nContent-Type: {content_type}\r\n\r\n",
             file_name.replace(['"', '\r', '\n'], "_")
         )
         .as_bytes(),
     );
     body.extend_from_slice(content);
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+/// Uploads one file as `multipart/form-data`, with plain text fields next to it.
+pub fn post_file(
+    url: &str,
+    field: &str,
+    file_name: &str,
+    content: &[u8],
+    fields: &[(&str, &str)],
+) -> Result<Value, AiError> {
+    let boundary = "----glossplay-7d1c5e0a93b44f2e";
+    let body = build_multipart_body(
+        boundary,
+        fields,
+        (field, file_name, "application/x-bittorrent", content),
+    );
     post_bytes(
         url,
         &format!("multipart/form-data; boundary={boundary}"),

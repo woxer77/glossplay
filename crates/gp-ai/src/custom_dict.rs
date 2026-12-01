@@ -2,6 +2,7 @@ use crate::{AiError, http};
 use gp_core::tokens::{TokenKind, tokenize};
 use serde::Serialize;
 use serde_json::Value;
+use std::path::Path;
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -78,15 +79,43 @@ impl CustomDictClient {
         entry_type: EntryType,
         context_sentence: &str,
     ) -> Result<(), AiError> {
+        self.send_word_with_audio(text, entry_type, context_sentence, None)
+    }
+
+    /// Sends a word or expression with an optional voice-line audio clip (`audio/mpeg`).
+    pub fn send_word_with_audio(
+        &self,
+        text: &str,
+        entry_type: EntryType,
+        context_sentence: &str,
+        audio_path: Option<&Path>,
+    ) -> Result<(), AiError> {
         self.validate()?;
         let payload = WordPayload {
             text,
             entry_type,
             context_sentence,
         };
+        let headers = self.auth_headers();
+        if let Some(path) = audio_path
+            && let Ok(bytes) = std::fs::read(path)
+            && !bytes.is_empty()
+        {
+            let payload_json =
+                serde_json::to_string(&payload).map_err(|e| AiError::BadResponse(e.to_string()))?;
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("voice_line.mp3");
+            return http::post_multipart_empty(
+                &self.url,
+                &headers,
+                &[("payload", &payload_json)],
+                ("audio", file_name, "audio/mpeg", &bytes),
+            );
+        }
         let body: Value =
             serde_json::to_value(&payload).map_err(|e| AiError::BadResponse(e.to_string()))?;
-        let headers = self.auth_headers();
         http::post_json_empty(&self.url, &headers, &body)
     }
 }
@@ -162,5 +191,38 @@ mod tests {
         assert_eq!(classify_text("don't", Some("en")), EntryType::Word);
         assert_eq!(classify_text("take care of", Some("en")), EntryType::Expression);
         assert_eq!(classify_text("look up", None), EntryType::Expression);
+    }
+
+    #[test]
+    fn send_word_with_audio_sends_multipart_payload_and_mpeg_clip() {
+        let srv = TestServer::start(vec![(201, r#"{"item":{"id":"1"}}"#.into())]);
+        let url = format!("{}/api/vocabulary", srv.url);
+        let client = CustomDictClient::new(&url, "glosso-key");
+        let dir = std::env::temp_dir();
+        let clip_path = dir.join(format!("glossplay_slice_{}.mp3", std::process::id()));
+        std::fs::write(&clip_path, b"ID3-fake-mp3-bytes").unwrap();
+
+        let res = client.send_word_with_audio(
+            "break a leg",
+            EntryType::Expression,
+            "Break a leg tonight!",
+            Some(&clip_path),
+        );
+        let _ = std::fs::remove_file(&clip_path);
+        assert!(res.is_ok(), "unexpected error: {res:?}");
+
+        let got = srv.received.lock().unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].path, "/api/vocabulary");
+        let headers_lower = got[0].headers.to_lowercase();
+        assert!(headers_lower.contains("x-api-key: glosso-key\r\n"));
+        assert!(headers_lower.contains("content-type: multipart/form-data; boundary="));
+        assert!(got[0].body.contains("name=\"payload\""));
+        assert!(got[0].body.contains("\"text\":\"break a leg\""));
+        assert!(got[0].body.contains("\"type\":\"expression\""));
+        assert!(got[0].body.contains("\"contextSentence\":\"Break a leg tonight!\""));
+        assert!(got[0].body.contains("name=\"audio\""));
+        assert!(got[0].body.contains("Content-Type: audio/mpeg"));
+        assert!(got[0].body.contains("ID3-fake-mp3-bytes"));
     }
 }
