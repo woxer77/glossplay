@@ -198,6 +198,11 @@ messages! {
     SendToCustomDict => ["Send to Glosso", "Отправить в Glosso", "Надіслати в Glosso"],
     CustomDictAddressRow => ["Dictionary API address", "Адрес API словаря", "Адреса API словника"],
     CustomDictTokenRow => ["API key", "Ключ API", "Ключ API"],
+    CustomDictSendAudioCheck => [
+        "Send voice line audio",
+        "Отправлять аудиофрагмент реплики",
+        "Надсилати аудіофрагмент репліки"
+    ],
     CustomDictNotConfigured => [
         "Dictionary API address and API key are not configured (Settings → Words)",
         "Адрес и ключ API словаря не настроены (Настройки → Слова)",

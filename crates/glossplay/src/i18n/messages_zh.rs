@@ -96,6 +96,7 @@ pub fn text(key: Tr) -> &'static str {
         Tr::SendToCustomDict => "发送到 Glosso",
         Tr::CustomDictAddressRow => "词典 API 地址",
         Tr::CustomDictTokenRow => "API 密钥",
+        Tr::CustomDictSendAudioCheck => "发送台词音频片段",
         Tr::CustomDictNotConfigured => "词典 API 地址和密钥未配置（设置 → 单词）",
         Tr::CustomDictSending => "正在发送到词典…",
         Tr::CustomDictAdded => "已添加到词典",
