@@ -1348,6 +1348,42 @@ impl App {
         seek_step_ms(self.cfg.player.seek_seconds)
     }
 
+    fn clip_source(&self, media_path: &str, out: PathBuf) -> Option<crate::jobs::ClipSource> {
+        let same_media = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.media == media_path);
+        let local = !media_path.contains("://")
+            || self.torrserver_stream(media_path).is_some();
+        // The address of an online video's sound is only known while it is open.
+        let online = self
+            .session
+            .as_ref()
+            .and_then(|s| s.online.as_ref()?.audio.clone())
+            .filter(|_| same_media);
+        let stream = self
+            .audio_tracks
+            .iter()
+            .find(|t| t.selected)
+            .and_then(|t| t.ff_index)
+            .filter(|_| same_media && online.is_none());
+        self.ffmpeg
+            .clone()
+            .filter(|_| local || online.is_some())
+            .map(|ffmpeg| crate::jobs::ClipSource {
+                ffmpeg,
+                media: online
+                    .as_ref()
+                    .map_or_else(|| media_path.to_owned(), |a| a.url.clone()),
+                input: online
+                    .as_ref()
+                    .map(|a| a.ffmpeg_input())
+                    .unwrap_or_default(),
+                stream,
+                out,
+            })
+    }
+
     pub fn export_to_anki(&mut self, vocab_id: i64) {
         let Some(entry) = self.vocab.iter().find(|v| v.id == vocab_id).cloned() else {
             return;
@@ -1362,36 +1398,10 @@ impl App {
         let image = dir.join(format!("glossplay_{vocab_id}.jpg"));
         let image = (image.is_file() || (on_screen && self.player.screenshot(&image).is_ok()))
             .then_some(image);
-        let local = !entry.word.media_path.contains("://")
-            || self.torrserver_stream(&entry.word.media_path).is_some();
-        // The address of an online video's sound is only known while it is open.
-        let online = self
-            .session
-            .as_ref()
-            .and_then(|s| s.online.as_ref()?.audio.clone())
-            .filter(|_| same_media);
-        let stream = self
-            .audio_tracks
-            .iter()
-            .find(|t| t.selected)
-            .and_then(|t| t.ff_index)
-            .filter(|_| same_media && online.is_none());
-        let audio = self
-            .ffmpeg
-            .clone()
-            .filter(|_| local || online.is_some())
-            .map(|ffmpeg| crate::jobs::ClipSource {
-                ffmpeg,
-                media: online
-                    .as_ref()
-                    .map_or_else(|| entry.word.media_path.clone(), |a| a.url.clone()),
-                input: online
-                    .as_ref()
-                    .map(|a| a.ffmpeg_input())
-                    .unwrap_or_default(),
-                stream,
-                out: dir.join(format!("glossplay_{vocab_id}.mp3")),
-            });
+        let audio = self.clip_source(
+            &entry.word.media_path,
+            dir.join(format!("glossplay_{vocab_id}.mp3")),
+        );
         self.toast(t(Tr::SendingToAnki));
         self.jobs.export_anki(
             vocab_id,
@@ -1444,12 +1454,28 @@ impl App {
             self.toast(t(Tr::CustomDictNotConfigured));
             return;
         }
+        let audio = self
+            .cfg
+            .custom_dict
+            .send_audio
+            .then(|| {
+                static COUNTER: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let out = paths::media_dir().join(format!(
+                    "glossplay_glosso_{vocab_id}_{}_{seq}.mp3",
+                    std::process::id()
+                ));
+                self.clip_source(&entry.word.media_path, out)
+            })
+            .flatten();
         self.toast(t(Tr::CustomDictSending));
         self.jobs.export_custom_dict(
             vocab_id,
             self.cfg.custom_dict.url.clone(),
             self.cfg.custom_dict.token.clone(),
             entry.word,
+            audio,
         );
     }
 

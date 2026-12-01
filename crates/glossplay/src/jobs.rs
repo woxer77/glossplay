@@ -399,20 +399,7 @@ impl Jobs {
     ) {
         self.spawn(move || {
             // The clip is optional: a card without audio is better than no card.
-            let audio = audio_job.and_then(|c| {
-                let len = (word.cue_end_ms - word.cue_start_ms).clamp(500, 20_000);
-                tools::extract_clip(
-                    &c.ffmpeg,
-                    &c.media,
-                    &c.input,
-                    c.stream,
-                    word.cue_start_ms,
-                    len,
-                    &c.out,
-                )
-                .ok()
-                .map(|_| c.out)
-            });
+            let audio = extract_voice_clip(&word, audio_job);
             let anki = AnkiClient::new(&url);
             let source = format!(
                 "{} — {}",
@@ -449,19 +436,29 @@ impl Jobs {
         url: String,
         token: String,
         word: gp_store::NewWord,
+        audio_job: Option<ClipSource>,
     ) {
         self.spawn(move || {
+            let audio = extract_voice_clip(&word, audio_job);
             let client = gp_ai::custom_dict::CustomDictClient::new(&url, &token);
             let lang = (!word.lang.trim().is_empty()).then_some(word.lang.as_str());
             let entry_type = gp_ai::custom_dict::classify_text(&word.word, lang);
             let result = client
-                .send_word(&word.word, entry_type, word.sentence.trim())
+                .send_word_with_audio(
+                    &word.word,
+                    entry_type,
+                    word.sentence.trim(),
+                    audio.as_deref(),
+                )
                 .map_err(|e| match e {
                     AiError::Network(ref msg) => format!("network: {msg}"),
                     AiError::Http { status: 401, .. } => "auth_401".to_string(),
                     AiError::Http { status, .. } => format!("status_{status}"),
                     other => other.to_string(),
                 });
+            if let Some(path) = audio {
+                let _ = std::fs::remove_file(path);
+            }
             Msg::CustomDict { vocab_id, result }
         });
     }
@@ -502,6 +499,26 @@ impl Jobs {
             }
         });
         handle
+    }
+}
+
+fn extract_voice_clip(word: &gp_store::NewWord, audio_job: Option<ClipSource>) -> Option<PathBuf> {
+    let c = audio_job?;
+    let len = (word.cue_end_ms - word.cue_start_ms).clamp(500, 20_000);
+    match tools::extract_clip(
+        &c.ffmpeg,
+        &c.media,
+        &c.input,
+        c.stream,
+        word.cue_start_ms,
+        len,
+        &c.out,
+    ) {
+        Ok(()) => Some(c.out),
+        Err(_) => {
+            let _ = std::fs::remove_file(&c.out);
+            None
+        }
     }
 }
 
@@ -1019,7 +1036,7 @@ mod tests {
         let ctx = egui::Context::default();
         let jobs = Jobs::new(ctx, store);
 
-        jobs.export_custom_dict(vocab_id, url, "testtoken123".into(), word_entry);
+        jobs.export_custom_dict(vocab_id, url, "testtoken123".into(), word_entry, None);
 
         let (request_line, auth_found, body_str) = server_thread.join().unwrap();
         assert!(request_line.starts_with("POST /api/words"));
@@ -1095,7 +1112,7 @@ mod tests {
 
         let ctx = egui::Context::default();
         let jobs = Jobs::new(ctx, store);
-        jobs.export_custom_dict(vocab_id, url, "key-expr".into(), word_entry);
+        jobs.export_custom_dict(vocab_id, url, "key-expr".into(), word_entry, None);
 
         let body_str = server_thread.join().unwrap();
         let body: serde_json::Value = serde_json::from_str(&body_str).unwrap();
