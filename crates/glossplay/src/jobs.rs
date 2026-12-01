@@ -399,20 +399,7 @@ impl Jobs {
     ) {
         self.spawn(move || {
             // The clip is optional: a card without audio is better than no card.
-            let audio = audio_job.and_then(|c| {
-                let len = (word.cue_end_ms - word.cue_start_ms).clamp(500, 20_000);
-                tools::extract_clip(
-                    &c.ffmpeg,
-                    &c.media,
-                    &c.input,
-                    c.stream,
-                    word.cue_start_ms,
-                    len,
-                    &c.out,
-                )
-                .ok()
-                .map(|_| c.out)
-            });
+            let audio = extract_voice_clip(&word, audio_job);
             let anki = AnkiClient::new(&url);
             let source = format!(
                 "{} — {}",
@@ -449,19 +436,29 @@ impl Jobs {
         url: String,
         token: String,
         word: gp_store::NewWord,
+        audio_job: Option<ClipSource>,
     ) {
         self.spawn(move || {
+            let audio = extract_voice_clip(&word, audio_job);
             let client = gp_ai::custom_dict::CustomDictClient::new(&url, &token);
             let lang = (!word.lang.trim().is_empty()).then_some(word.lang.as_str());
             let entry_type = gp_ai::custom_dict::classify_text(&word.word, lang);
             let result = client
-                .send_word(&word.word, entry_type, word.sentence.trim())
+                .send_word_with_audio(
+                    &word.word,
+                    entry_type,
+                    word.sentence.trim(),
+                    audio.as_deref(),
+                )
                 .map_err(|e| match e {
                     AiError::Network(ref msg) => format!("network: {msg}"),
                     AiError::Http { status: 401, .. } => "auth_401".to_string(),
                     AiError::Http { status, .. } => format!("status_{status}"),
                     other => other.to_string(),
                 });
+            if let Some(path) = audio {
+                let _ = std::fs::remove_file(path);
+            }
             Msg::CustomDict { vocab_id, result }
         });
     }
@@ -502,6 +499,26 @@ impl Jobs {
             }
         });
         handle
+    }
+}
+
+fn extract_voice_clip(word: &gp_store::NewWord, audio_job: Option<ClipSource>) -> Option<PathBuf> {
+    let c = audio_job?;
+    let len = (word.cue_end_ms - word.cue_start_ms).clamp(500, 20_000);
+    match tools::extract_clip(
+        &c.ffmpeg,
+        &c.media,
+        &c.input,
+        c.stream,
+        word.cue_start_ms,
+        len,
+        &c.out,
+    ) {
+        Ok(()) => Some(c.out),
+        Err(_) => {
+            let _ = std::fs::remove_file(&c.out);
+            None
+        }
     }
 }
 
@@ -1019,7 +1036,7 @@ mod tests {
         let ctx = egui::Context::default();
         let jobs = Jobs::new(ctx, store);
 
-        jobs.export_custom_dict(vocab_id, url, "testtoken123".into(), word_entry);
+        jobs.export_custom_dict(vocab_id, url, "testtoken123".into(), word_entry, None);
 
         let (request_line, auth_found, body_str) = server_thread.join().unwrap();
         assert!(request_line.starts_with("POST /api/words"));
@@ -1095,7 +1112,7 @@ mod tests {
 
         let ctx = egui::Context::default();
         let jobs = Jobs::new(ctx, store);
-        jobs.export_custom_dict(vocab_id, url, "key-expr".into(), word_entry);
+        jobs.export_custom_dict(vocab_id, url, "key-expr".into(), word_entry, None);
 
         let body_str = server_thread.join().unwrap();
         let body: serde_json::Value = serde_json::from_str(&body_str).unwrap();
@@ -1105,5 +1122,175 @@ mod tests {
 
         let msg = jobs.rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(msg, Msg::CustomDict { vocab_id: id, result: Ok(()) } if id == vocab_id));
+    }
+
+    fn capture_one_post() -> (
+        String,
+        std::thread::JoinHandle<(String, String, String)>,
+    ) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://127.0.0.1:{}/api/vocabulary", addr.port());
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            let mut headers = String::new();
+            let mut content_length = 0usize;
+            loop {
+                let mut h = String::new();
+                reader.read_line(&mut h).unwrap();
+                if h.trim().is_empty() {
+                    break;
+                }
+                if h.to_lowercase().starts_with("content-length:") {
+                    content_length = h.split(':').nth(1).unwrap().trim().parse().unwrap();
+                }
+                headers.push_str(&h);
+            }
+            let mut body = vec![0u8; content_length];
+            reader.read_exact(&mut body).unwrap();
+            let body_str = String::from_utf8_lossy(&body).into_owned();
+            stream
+                .write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            (request_line, headers, body_str)
+        });
+        (url, handle)
+    }
+
+    fn write_mock_ffmpeg(dir: &std::path::Path, name: &str, exit_ok: bool) -> PathBuf {
+        #[cfg(windows)]
+        let (path, script) = {
+            let path = dir.join(format!("{name}.cmd"));
+            let body = if exit_ok {
+                "@echo off\r\nset \"last=\"\r\nfor %%a in (%*) do set \"last=%%~a\"\r\necho FAKE-MP3-CLIP>\"%last%\"\r\n"
+            } else {
+                "@echo off\r\nset \"last=\"\r\nfor %%a in (%*) do set \"last=%%~a\"\r\necho PARTIAL>\"%last%\"\r\nexit /b 1\r\n"
+            };
+            (path, body)
+        };
+        #[cfg(not(windows))]
+        let (path, script) = {
+            let path = dir.join(format!("{name}.sh"));
+            let body = if exit_ok {
+                "#!/bin/sh\nfor last; do true; done\nprintf 'FAKE-MP3-CLIP' > \"$last\"\n"
+            } else {
+                "#!/bin/sh\nfor last; do true; done\nprintf 'PARTIAL' > \"$last\"\nexit 1\n"
+            };
+            (path, body)
+        };
+        std::fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&path, perms).unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn custom_dict_export_job_attaches_audio_and_cleans_temp_file() {
+        let scratch = gp_core::scratch::TempDir::new("glosso-audio-ok");
+        let ffmpeg = write_mock_ffmpeg(&scratch, "mock_ffmpeg", true);
+        let out_path = scratch.join("voice_line.mp3");
+        let (url, server) = capture_one_post();
+
+        let store = Store::open_in_memory().unwrap();
+        let word_entry = gp_store::NewWord {
+            word: "ephemeral".into(),
+            lang: "en".into(),
+            sentence: "An ephemeral moment.".into(),
+            media_path: "sample.mkv".into(),
+            cue_start_ms: 1_000,
+            cue_end_ms: 3_500,
+            ..Default::default()
+        };
+        let vocab_id = store.save_word(&word_entry).unwrap();
+
+        let jobs = Jobs::new(egui::Context::default(), store);
+        jobs.export_custom_dict(
+            vocab_id,
+            url,
+            "key-audio".into(),
+            word_entry,
+            Some(ClipSource {
+                ffmpeg,
+                media: "sample.mkv".into(),
+                input: Vec::new(),
+                stream: None,
+                out: out_path.clone(),
+            }),
+        );
+
+        let (request_line, headers, body_str) = server.join().unwrap();
+        assert!(request_line.starts_with("POST /api/vocabulary"));
+        let headers_lower = headers.to_lowercase();
+        assert!(headers_lower.contains("x-api-key: key-audio"));
+        assert!(headers_lower.contains("content-type: multipart/form-data; boundary="));
+        assert!(body_str.contains("name=\"payload\""));
+        assert!(body_str.contains("\"text\":\"ephemeral\""));
+        assert!(body_str.contains("name=\"audio\""));
+        assert!(body_str.contains("Content-Type: audio/mpeg"));
+        assert!(body_str.contains("FAKE-MP3-CLIP"));
+
+        let msg = jobs.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(msg, Msg::CustomDict { vocab_id: id, result: Ok(()) } if id == vocab_id));
+        assert!(!out_path.exists(), "temporary mp3 clip must be deleted");
+    }
+
+    #[test]
+    fn custom_dict_export_job_falls_back_to_json_when_ffmpeg_fails() {
+        let scratch = gp_core::scratch::TempDir::new("glosso-audio-fallback");
+        let ffmpeg = write_mock_ffmpeg(&scratch, "fail_ffmpeg", false);
+        let out_path = scratch.join("voice_line_fail.mp3");
+        let (url, server) = capture_one_post();
+
+        let store = Store::open_in_memory().unwrap();
+        let word_entry = gp_store::NewWord {
+            word: "resilient".into(),
+            lang: "en".into(),
+            sentence: "A resilient fallback.".into(),
+            media_path: "sample.mkv".into(),
+            cue_start_ms: 5_000,
+            cue_end_ms: 8_000,
+            ..Default::default()
+        };
+        let vocab_id = store.save_word(&word_entry).unwrap();
+
+        let jobs = Jobs::new(egui::Context::default(), store);
+        jobs.export_custom_dict(
+            vocab_id,
+            url,
+            "key-fallback".into(),
+            word_entry,
+            Some(ClipSource {
+                ffmpeg,
+                media: "sample.mkv".into(),
+                input: Vec::new(),
+                stream: None,
+                out: out_path.clone(),
+            }),
+        );
+
+        let (request_line, headers, body_str) = server.join().unwrap();
+        assert!(request_line.starts_with("POST /api/vocabulary"));
+        let headers_lower = headers.to_lowercase();
+        assert!(headers_lower.contains("x-api-key: key-fallback"));
+        assert!(headers_lower.contains("content-type: application/json"));
+        let body: serde_json::Value = serde_json::from_str(&body_str).unwrap();
+        assert_eq!(body["text"], "resilient");
+        assert_eq!(body["type"], "word");
+        assert_eq!(body["contextSentence"], "A resilient fallback.");
+
+        let msg = jobs.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(msg, Msg::CustomDict { vocab_id: id, result: Ok(()) } if id == vocab_id));
+        assert!(!out_path.exists(), "partial clip must be cleaned up");
     }
 }

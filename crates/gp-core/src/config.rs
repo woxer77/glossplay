@@ -298,11 +298,22 @@ impl Default for Anki {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct CustomDict {
     pub url: String,
     pub token: String,
+    pub send_audio: bool,
+}
+
+impl Default for CustomDict {
+    fn default() -> Self {
+        CustomDict {
+            url: String::new(),
+            token: String::new(),
+            send_audio: true,
+        }
+    }
 }
 
 /// The user's own search server (Torznab) and TorrServer. Nothing is built in: search stays
@@ -436,6 +447,34 @@ token = "secret123"
         assert_eq!(c.custom_dict.token, "secret123");
         let serialized = c.to_toml();
         let back = Config::from_toml(&serialized).unwrap();
+        assert_eq!(back.custom_dict, c.custom_dict);
+    }
+
+    #[test]
+    fn custom_dict_send_audio_defaults_to_true() {
+        assert!(CustomDict::default().send_audio);
+        assert!(Config::default().custom_dict.send_audio);
+    }
+
+    #[test]
+    fn custom_dict_old_toml_without_send_audio_defaults_to_true() {
+        let old = Config::from_toml(
+            "[custom_dict]\nurl = \"http://127.0.0.1:9999/api/vocabulary\"\ntoken = \"secret\"\n",
+        )
+        .unwrap();
+        assert!(old.custom_dict.send_audio);
+    }
+
+    #[test]
+    fn custom_dict_send_audio_false_roundtrip() {
+        let mut c = Config::default();
+        c.custom_dict.url = "http://127.0.0.1:9999/api/vocabulary".into();
+        c.custom_dict.token = "secret".into();
+        c.custom_dict.send_audio = false;
+
+        let toml = c.to_toml();
+        let back = Config::from_toml(&toml).unwrap();
+        assert!(!back.custom_dict.send_audio);
         assert_eq!(back.custom_dict, c.custom_dict);
     }
 

@@ -785,6 +785,12 @@ fn words(ui: &mut egui::Ui, form: &Form, draft: &mut Config) {
     form.row(ui, t(Tr::CustomDictTokenRow), None, |ui| {
         form.secret(ui, &mut draft.custom_dict.token);
     });
+    form.check(
+        ui,
+        &mut draft.custom_dict.send_audio,
+        t(Tr::CustomDictSendAudioCheck),
+        None,
+    );
 }
 
 fn player(ui: &mut egui::Ui, form: &Form, draft: &mut Config) {
