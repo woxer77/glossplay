@@ -59,6 +59,10 @@ pub enum Msg {
         vocab_id: i64,
         result: Result<i64, String>,
     },
+    AnkiStatus {
+        url: String,
+        connected: bool,
+    },
     CustomDict {
         vocab_id: i64,
         result: Result<(), String>,

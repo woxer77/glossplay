@@ -226,6 +226,8 @@ impl App {
             self.apply_settings(draft);
         } else if open && !cancel {
             self.settings_draft = Some(draft);
+        } else if tab == SettingsTab::Words {
+            self.probe_anki(true);
         }
     }
 }

@@ -1681,16 +1681,19 @@ impl App {
     }
 
     fn word_list(&mut self, ui: &mut egui::Ui) {
+        self.probe_anki(false);
         if self.vocab.is_empty() {
             ui.label(RichText::new(t(Tr::WordsEmpty)).color(theme::muted()));
             return;
         }
+        let anki_ready = self.anki_ready();
         let needle = self.search.to_lowercase();
         let current_media = self.session.as_ref().map(|s| s.media.clone());
-        let (mut jump, mut anki, mut custom_dict, mut delete) = (None, None, None, None);
+        let mut action = WordCardAction::default();
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| {
+                ui.set_max_width(ui.available_width());
                 for entry in &self.vocab {
                     let w = &entry.word;
                     if !needle.is_empty()
@@ -1699,94 +1702,25 @@ impl App {
                     {
                         continue;
                     }
-                    egui::Frame::NONE
-                        .fill(theme::raised())
-                        .corner_radius(8)
-                        .inner_margin(10)
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new(&w.word)
-                                        .size(17.0)
-                                        .strong()
-                                        .family(theme::subs_family(None, &w.word)),
-                                );
-                                ui.label(RichText::new(&w.translation).color(theme::accent()));
-                            });
-                            ui.label(
-                                RichText::new(&w.sentence)
-                                    .color(theme::muted())
-                                    .small()
-                                    .family(theme::subs_family(None, &w.sentence)),
-                            );
-                            ui.horizontal(|ui| {
-                                if current_media.as_deref() == Some(w.media_path.as_str())
-                                    && ui
-                                        .small_button(t(Tr::ShowWord))
-                                        .on_hover_text(t(Tr::JumpHint))
-                                        .clicked()
-                                {
-                                    jump = Some(w.cue_start_ms);
-                                }
-                                let label = if entry.anki_note_id.is_some() {
-                                    t(Tr::InAnki)
-                                } else {
-                                    t(Tr::SendToAnki)
-                                };
-                                if ui
-                                    .add_enabled(
-                                        entry.anki_note_id.is_none(),
-                                        egui::Button::new(label).small(),
-                                    )
-                                    .clicked()
-                                {
-                                    anki = Some(entry.id);
-                                }
-                                let dict_label = if entry.custom_dict_synced_at.is_some() {
-                                    t(Tr::InCustomDict)
-                                } else {
-                                    t(Tr::SendToCustomDict)
-                                };
-                                if ui
-                                    .add_enabled(
-                                        entry.custom_dict_synced_at.is_none(),
-                                        egui::Button::new(dict_label).small(),
-                                    )
-                                    .clicked()
-                                {
-                                    custom_dict = Some(entry.id);
-                                }
-                                if ui
-                                    .small_button(
-                                        RichText::new(t(Tr::DeleteWord)).color(theme::danger()),
-                                    )
-                                    .clicked()
-                                {
-                                    delete = Some(entry.id);
-                                }
-                                ui.label(
-                                    RichText::new(&w.media_title).color(theme::muted()).small(),
-                                );
-                            });
-                        });
+                    word_list_card(ui, entry, current_media.as_deref(), anki_ready, &mut action);
                 }
             });
-        if let Some(ms) = jump {
+        if let Some(ms) = action.jump {
             self.player.seek(ms);
         }
-        if let Some(id) = anki {
+        if let Some(id) = action.anki {
             self.export_to_anki(id);
         }
-        if let Some(id) = custom_dict {
+        if let Some(id) = action.custom_dict {
             self.export_to_custom_dict(id);
         }
-        if let Some(id) = delete {
+        if let Some(id) = action.delete {
             self.delete_word(id);
         }
     }
 
     fn word_popup(&mut self, ctx: &egui::Context) {
+        let anki_ready = self.anki_ready();
         let Some(p) = self.popup.as_ref().filter(|_| self.window_shot.is_none()) else {
             return;
         };
@@ -1805,7 +1739,7 @@ impl App {
             .as_ref()
             .and_then(|s| s.primary_track())
             .and_then(|t| t.track.lang.clone());
-        let (mut save, mut anki, mut custom_dict, mut close) = (false, false, false, false);
+        let (mut actions, mut close) = (PopupActions::default(), false);
         // Above the subtitles and the controls, below every window.
         egui::Area::new(Id::unique("word-popup"))
             .order(egui::Order::Middle)
@@ -1874,50 +1808,22 @@ impl App {
                             );
                         }
                         ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            let label = if p.saved_id.is_some() {
-                                t(Tr::WordSaved)
-                            } else {
-                                t(Tr::SaveWord)
-                            };
-                            let button = ui.button(label);
-                            crate::record::place("save_word", button.rect);
-                            if button.clicked() {
-                                save = true;
-                            }
-                            let label = if in_anki {
-                                t(Tr::InAnki)
-                            } else {
-                                t(Tr::SendToAnki)
-                            };
-                            let send = ui.add_enabled(!in_anki, egui::Button::new(label));
-                            crate::record::place("send_to_anki", send.rect);
-                            if send.clicked() {
-                                anki = true;
-                            }
-                            let dict_label = if in_custom_dict {
-                                t(Tr::InCustomDict)
-                            } else {
-                                t(Tr::SendToCustomDict)
-                            };
-                            let send_dict =
-                                ui.add_enabled(!in_custom_dict, egui::Button::new(dict_label));
-                            crate::record::place("send_to_custom_dict", send_dict.rect);
-                            if send_dict.clicked() {
-                                custom_dict = true;
-                            }
-                            if ui.button(t(Tr::CopyWord)).clicked() {
-                                ui.ctx().copy_text(p.word.clone());
-                            }
-                        });
+                        actions = word_popup_actions(
+                            ui,
+                            &p.word,
+                            p.saved_id.is_some(),
+                            in_anki,
+                            in_custom_dict,
+                            anki_ready,
+                        );
                     });
             });
-        if save || anki || custom_dict {
+        if actions.save || actions.anki || actions.custom_dict {
             let id = self.save_popup_word();
-            if let (true, Some(id)) = (anki, id) {
+            if let (true, Some(id)) = (actions.anki, id) {
                 self.export_to_anki(id);
             }
-            if let (true, Some(id)) = (custom_dict, id) {
+            if let (true, Some(id)) = (actions.custom_dict, id) {
                 self.export_to_custom_dict(id);
             }
         }
@@ -1995,6 +1901,177 @@ impl App {
             None
         }
     }
+}
+
+#[derive(Default)]
+struct WordCardAction {
+    jump: Option<Ms>,
+    anki: Option<i64>,
+    custom_dict: Option<i64>,
+    delete: Option<i64>,
+}
+
+fn word_list_card(
+    ui: &mut egui::Ui,
+    entry: &gp_store::VocabEntry,
+    current_media: Option<&str>,
+    anki_ready: bool,
+    action: &mut WordCardAction,
+) {
+    let w = &entry.word;
+    egui::Frame::NONE
+        .fill(theme::raised())
+        .corner_radius(8)
+        .inner_margin(10)
+        .show(ui, |ui| {
+            let card_width = ui.available_width();
+            ui.set_width(card_width);
+            ui.set_max_width(card_width);
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&w.word)
+                            .size(17.0)
+                            .strong()
+                            .family(theme::subs_family(None, &w.word)),
+                    )
+                    .wrap(),
+                );
+                ui.add(
+                    egui::Label::new(RichText::new(&w.translation).color(theme::accent())).wrap(),
+                );
+            });
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&w.sentence)
+                        .color(theme::muted())
+                        .small()
+                        .family(theme::subs_family(None, &w.sentence)),
+                )
+                .wrap(),
+            );
+            ui.horizontal_wrapped(|ui| {
+                if current_media == Some(w.media_path.as_str())
+                    && ui
+                        .small_button(t(Tr::ShowWord))
+                        .on_hover_text(t(Tr::JumpHint))
+                        .clicked()
+                {
+                    action.jump = Some(w.cue_start_ms);
+                }
+                let dict_label = if entry.custom_dict_synced_at.is_some() {
+                    t(Tr::InCustomDict)
+                } else {
+                    t(Tr::SendToCustomDict)
+                };
+                if ui
+                    .add_enabled(
+                        entry.custom_dict_synced_at.is_none(),
+                        egui::Button::new(dict_label).small(),
+                    )
+                    .clicked()
+                {
+                    action.custom_dict = Some(entry.id);
+                }
+                if anki_ready || entry.anki_note_id.is_some() {
+                    let label = if entry.anki_note_id.is_some() {
+                        t(Tr::InAnki)
+                    } else {
+                        t(Tr::SendToAnki)
+                    };
+                    if ui
+                        .add_enabled(
+                            entry.anki_note_id.is_none(),
+                            egui::Button::new(label).small(),
+                        )
+                        .clicked()
+                    {
+                        action.anki = Some(entry.id);
+                    }
+                }
+                if ui
+                    .small_button(RichText::new(t(Tr::DeleteWord)).color(theme::danger()))
+                    .clicked()
+                {
+                    action.delete = Some(entry.id);
+                }
+            });
+            if !w.media_title.is_empty() {
+                ui.add(
+                    egui::Label::new(RichText::new(&w.media_title).color(theme::muted()).small())
+                        .truncate(),
+                )
+                .on_hover_text(&w.media_title);
+            }
+        });
+}
+
+#[derive(Default)]
+struct PopupActions {
+    save: bool,
+    anki: bool,
+    custom_dict: bool,
+    #[cfg(test)]
+    rects: Vec<(&'static str, Rect)>,
+}
+
+fn word_popup_actions(
+    ui: &mut egui::Ui,
+    word: &str,
+    saved: bool,
+    in_anki: bool,
+    in_custom_dict: bool,
+    anki_ready: bool,
+) -> PopupActions {
+    let mut out = PopupActions::default();
+    ui.horizontal_wrapped(|ui| {
+        let dict_label = if in_custom_dict {
+            t(Tr::InCustomDict)
+        } else {
+            t(Tr::SendToCustomDict)
+        };
+        let send_dict = ui.add_enabled(!in_custom_dict, egui::Button::new(dict_label));
+        crate::record::place("send_to_custom_dict", send_dict.rect);
+        #[cfg(test)]
+        out.rects.push(("send_to_custom_dict", send_dict.rect));
+        if send_dict.clicked() {
+            out.custom_dict = true;
+        }
+        let label = if saved {
+            t(Tr::WordSaved)
+        } else {
+            t(Tr::SaveWord)
+        };
+        let button = ui.button(label);
+        crate::record::place("save_word", button.rect);
+        #[cfg(test)]
+        out.rects.push(("save_word", button.rect));
+        if button.clicked() {
+            out.save = true;
+        }
+        let copy = ui.button(t(Tr::CopyWord));
+        crate::record::place("copy_word", copy.rect);
+        #[cfg(test)]
+        out.rects.push(("copy_word", copy.rect));
+        if copy.clicked() {
+            ui.ctx().copy_text(word.to_owned());
+        }
+        if anki_ready {
+            let label = if in_anki {
+                t(Tr::InAnki)
+            } else {
+                t(Tr::SendToAnki)
+            };
+            let send = ui.add_enabled(!in_anki, egui::Button::new(label));
+            crate::record::place("send_to_anki", send.rect);
+            #[cfg(test)]
+            out.rects.push(("send_to_anki", send.rect));
+            if send.clicked() {
+                out.anki = true;
+            }
+        }
+    });
+    out
 }
 
 /// A row of widgets in the middle of a centred column. egui centres single widgets only, so

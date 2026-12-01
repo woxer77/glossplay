@@ -80,6 +80,9 @@ pub struct App {
     pub ffmpeg: Option<PathBuf>,
     pub saved_words: HashSet<String>,
     pub vocab: Vec<VocabEntry>,
+    pub anki_connected: bool,
+    anki_probing: bool,
+    anki_probe_at: Option<Instant>,
     pub tokens: HashMap<(usize, usize), Rc<Vec<Token>>>,
     pub popup: Option<WordPopup>,
     next_request: u64,
@@ -246,6 +249,9 @@ impl App {
             trainer: Trainer::new(cfg.training.autopause),
             saved_words: vocab.iter().map(|v| v.word.word.to_lowercase()).collect(),
             vocab,
+            anki_connected: false,
+            anki_probing: false,
+            anki_probe_at: None,
             player,
             video: VideoSurface::new(render),
             jobs,
@@ -310,6 +316,7 @@ impl App {
         if app.cfg.tts.enabled && !app.quiet && app.dub_ready() {
             app.set_dub(true);
         }
+        app.probe_anki(true);
         if let Some(e) = config_error {
             let e = tf(Tr::ConfigUsingDefaults, &[&e]);
             eprintln!("{e}");
@@ -986,6 +993,7 @@ impl App {
                 }
                 Msg::Anki { vocab_id, result } => match result {
                     Ok(note_id) => {
+                        self.anki_connected = true;
                         let _ = self
                             .jobs
                             .store
@@ -995,8 +1003,20 @@ impl App {
                         self.reload_vocab();
                         self.toast(t(Tr::AddedToAnki));
                     }
-                    Err(e) => self.toast(tf(Tr::AnkiError, &[&e])),
+                    Err(e) => {
+                        if e == t(Tr::AnkiNotRunning) {
+                            self.anki_connected = false;
+                        }
+                        self.toast(tf(Tr::AnkiError, &[&e]));
+                    }
                 },
+                Msg::AnkiStatus { url, connected } => {
+                    if url == self.cfg.anki.url.trim() {
+                        self.anki_connected = connected;
+                        self.anki_probing = false;
+                        self.anki_probe_at = Some(Instant::now());
+                    }
+                }
                 Msg::CustomDict { vocab_id, result } => match result {
                     Ok(()) => {
                         let now = std::time::SystemTime::now()
@@ -1151,6 +1171,7 @@ impl App {
             resume_on_close: was_playing,
         });
         self.player.set_paused(true);
+        self.probe_anki(false);
     }
 
     /// Toggles a word token in the active word popup when Ctrl-clicked, or opens a new popup.
@@ -1362,6 +1383,37 @@ impl App {
         );
     }
 
+    pub fn anki_configured(&self) -> bool {
+        !self.cfg.anki.url.trim().is_empty() && !self.cfg.anki.deck.trim().is_empty()
+    }
+
+    pub fn anki_ready(&self) -> bool {
+        self.anki_configured() && self.anki_connected
+    }
+
+    pub fn probe_anki(&mut self, force: bool) {
+        if !self.anki_configured() {
+            self.anki_connected = false;
+            self.anki_probing = false;
+            return;
+        }
+        if self.anki_probing && !force {
+            return;
+        }
+        if !force
+            && let Some(at) = self.anki_probe_at
+            && at.elapsed() < Duration::from_secs(15)
+        {
+            return;
+        }
+        self.anki_probing = true;
+        let url = self.cfg.anki.url.trim().to_owned();
+        self.jobs.spawn(move || {
+            let connected = gp_ai::anki::AnkiClient::new(&url).version().is_ok();
+            Msg::AnkiStatus { url, connected }
+        });
+    }
+
     pub fn export_to_custom_dict(&mut self, vocab_id: i64) {
         let Some(entry) = self.vocab.iter().find(|v| v.id == vocab_id).cloned() else {
             return;
@@ -1447,6 +1499,7 @@ impl App {
         if let Err(e) = paths::save_config(&mut self.cfg) {
             self.toast(tf(Tr::CouldNotSaveSettings, &[&e]));
         }
+        self.probe_anki(true);
     }
 
     /// The moment the subtitles on screen belong to; see `Trainer::shown_at`.
