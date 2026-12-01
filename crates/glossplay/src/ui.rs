@@ -792,16 +792,37 @@ impl App {
             );
             self.primary_lines(ui, &draw, &primary, track, size, max_width, &mut y)
         };
-        if let Some((word, cue, token, anchor, ctrl)) = clicked {
-            if ctrl {
-                self.toggle_word_token(cue, token, anchor);
-            } else {
-                self.open_word(word, cue, token, anchor);
+        if let Some(action) = clicked {
+            match action {
+                SubAction::ClickWord {
+                    word,
+                    cue,
+                    token,
+                    anchor,
+                    ctrl,
+                } => {
+                    if ctrl {
+                        self.toggle_word_token(cue, token, anchor);
+                    } else {
+                        self.open_word(word, cue, token, anchor);
+                    }
+                }
+                SubAction::SelectPhrase {
+                    text,
+                    cue,
+                    tokens,
+                    anchor,
+                } => {
+                    self.open_selection(text, cue, tokens, anchor);
+                }
             }
+        }
+        if self.sub_drag.is_some() && !ui.input(|i| i.pointer.primary_down()) {
+            self.sub_drag = None;
         }
     }
 
-    /// Draws the original lines from `y` away from the edge and returns the word clicked.
+    /// Draws the original lines from `y` away from the edge and returns the word or phrase action.
     #[allow(clippy::too_many_arguments)]
     fn primary_lines(
         &mut self,
@@ -812,12 +833,15 @@ impl App {
         size: f32,
         max_width: f32,
         y: &mut f32,
-    ) -> Option<(String, usize, usize, egui::Pos2, bool)> {
+    ) -> Option<SubAction> {
         let (_rect, look, scale) = (draw.rect, &draw.look, draw.scale);
         let (track_index, lang) = track;
         let ctrl_held = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
         let words_live = !self.modal_open();
-        let mut clicked: Option<(String, usize, usize, egui::Pos2, bool)> = None;
+        let pointer_pos = ui.input(|i| i.pointer.interact_pos());
+        let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
+        let primary_down = ui.input(|i| i.pointer.primary_down());
+        let mut action: Option<SubAction> = None;
         let ordered: Vec<&crate::session::Line> = if draw.down {
             lines.iter().collect()
         } else {
@@ -866,82 +890,169 @@ impl App {
                 ui.painter()
                     .rect_filled(block.expand2(vec2(12.0, 4.0)), 8.0, plate);
             }
+
+            let mut laid = Vec::new();
+            let mut galleys = Vec::new();
             for (r, row) in rows.iter().enumerate() {
                 let width: f32 = row.iter().map(|(_, g)| g.size().x).sum();
                 let mut x = draw.center_x - width / 2.0;
                 let top = block.top() + r as f32 * row_height;
                 for (i, galley) in row {
                     let token = &tokens[*i];
-                    let word_rect =
+                    let rect =
                         Rect::from_min_size(pos2(x, top), vec2(galley.size().x, row_height));
                     let at = pos2(x, top + (row_height - galley.size().y) / 2.0);
                     x += galley.size().x;
-                    if token.kind != TokenKind::Word {
-                        substyle::paint(
-                            ui.painter(),
-                            at,
-                            galley.clone(),
-                            look.original,
-                            look,
-                            scale,
-                        );
-                        continue;
-                    }
-                    let word = &line.text[token.range.clone()];
-                    crate::control::word_drawn(track_index, line.cue, *i, word_rect);
-                    let resp = words_live.then(|| {
-                        ui.interact(
-                            word_rect,
-                            Id::unique(("word", line.cue, *i)),
-                            Sense::click(),
-                        )
+                    laid.push(LaidToken {
+                        index: *i,
+                        kind: token.kind,
+                        byte_range: token.range.clone(),
+                        rect,
+                        at,
+                        row: r,
                     });
-                    let hovered = resp.as_ref().is_some_and(|r| r.hovered());
-                    let selected = self
-                        .popup
-                        .as_ref()
-                        .is_some_and(|p| p.contains_token(line.cue, *i));
-                    if hovered || selected {
-                        ui.painter().rect_filled(
-                            word_rect.expand2(vec2(2.0, 0.0)),
-                            5.0,
-                            look.hover,
-                        );
+                    galleys.push(galley.clone());
+                }
+            }
+
+            let block_resp = words_live.then(|| {
+                ui.interact(
+                    block,
+                    Id::unique(("sub-line", line.cue)),
+                    Sense::click_and_drag(),
+                )
+            });
+
+            if let Some(ref resp) = block_resp {
+                if resp.secondary_clicked() {
+                    self.menu_request = resp.interact_pointer_pos();
+                }
+                if self.sub_drag.is_none()
+                    && primary_pressed
+                    && resp.is_pointer_button_down_on()
+                    && let Some(pos) = pointer_pos
+                {
+                    self.sub_drag = Some(crate::app::SubDrag {
+                        cue: line.cue,
+                        start: pos,
+                        current: pos,
+                        moved: false,
+                    });
+                }
+            }
+
+            let mut drag_selected = std::collections::HashSet::new();
+            if self.sub_drag.as_ref().is_some_and(|d| d.cue == line.cue) {
+                if primary_down {
+                    let drag = self.sub_drag.as_mut().unwrap();
+                    if let Some(pos) = pointer_pos {
+                        drag.current = pos;
                     }
-                    if hovered {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    let start_idx = point_to_laid_index(&laid, drag.start);
+                    let cur_idx = point_to_laid_index(&laid, drag.current);
+                    if drag.start.distance(drag.current) > 4.0 || start_idx != cur_idx {
+                        drag.moved = true;
                     }
-                    substyle::paint(ui.painter(), at, galley.clone(), look.original, look, scale);
-                    if self.saved_words.contains(&word.to_lowercase()) {
-                        let under = word_rect.bottom() - row_height * 0.1;
-                        ui.painter().line_segment(
-                            [
-                                pos2(word_rect.left(), under),
-                                pos2(word_rect.right(), under),
-                            ],
-                            Stroke::new(2.0 * scale, look.saved),
-                        );
-                    }
-                    if let Some(r) = resp {
-                        if r.clicked() {
-                            clicked = Some((
-                                word.to_owned(),
-                                line.cue,
-                                *i,
-                                word_rect.center_top(),
-                                ctrl_held,
-                            ));
+                    if drag.moved {
+                        if let Some(sel) =
+                            select_tokens(&laid, &line.text, drag.start, drag.current)
+                        {
+                            drag_selected.extend(sel.word_tokens);
                         }
-                        // The word sits on the picture, so it opens the picture's menu.
-                        if r.secondary_clicked() {
-                            self.menu_request = r.interact_pointer_pos();
-                        }
+                    } else if let Some(idx) = start_idx
+                        && laid[idx].kind == TokenKind::Word
+                    {
+                        drag_selected.insert(laid[idx].index);
                     }
+                } else {
+                    let drag = self.sub_drag.take().unwrap();
+                    if drag.moved {
+                        if let Some(sel) =
+                            select_tokens(&laid, &line.text, drag.start, drag.current)
+                        {
+                            let tokens = sel
+                                .word_tokens
+                                .into_iter()
+                                .map(|idx| (line.cue, idx))
+                                .collect();
+                            action = Some(SubAction::SelectPhrase {
+                                text: sel.text,
+                                cue: line.cue,
+                                tokens,
+                                anchor: sel.anchor,
+                            });
+                        }
+                    } else if let Some(t) = laid
+                        .iter()
+                        .find(|t| t.kind == TokenKind::Word && t.rect.contains(drag.start))
+                    {
+                        action = Some(SubAction::ClickWord {
+                            word: line.text[t.byte_range.clone()].to_owned(),
+                            cue: line.cue,
+                            token: t.index,
+                            anchor: t.rect.center_top(),
+                            ctrl: ctrl_held,
+                        });
+                    }
+                }
+            }
+
+            let cue_dragging = self.sub_drag.as_ref().is_some_and(|d| d.cue == line.cue);
+            let hover_pos = block_resp
+                .as_ref()
+                .filter(|r| r.hovered())
+                .and(pointer_pos);
+            if cue_dragging {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+            }
+
+            for (t, galley) in laid.iter().zip(galleys.iter()) {
+                if t.kind != TokenKind::Word {
+                    substyle::paint(
+                        ui.painter(),
+                        t.at,
+                        galley.clone(),
+                        look.original,
+                        look,
+                        scale,
+                    );
+                    continue;
+                }
+                let word = &line.text[t.byte_range.clone()];
+                crate::control::word_drawn(track_index, line.cue, t.index, t.rect);
+                let hovered = !cue_dragging && hover_pos.is_some_and(|p| t.rect.contains(p));
+                let selected = drag_selected.contains(&t.index)
+                    || (!cue_dragging
+                        && self
+                            .popup
+                            .as_ref()
+                            .is_some_and(|p| p.contains_token(line.cue, t.index)));
+                if hovered || selected {
+                    ui.painter()
+                        .rect_filled(t.rect.expand2(vec2(2.0, 0.0)), 5.0, look.hover);
+                }
+                if hovered {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                substyle::paint(
+                    ui.painter(),
+                    t.at,
+                    galley.clone(),
+                    look.original,
+                    look,
+                    scale,
+                );
+                if self.saved_words.contains(&word.to_lowercase()) {
+                    let under = t.rect.bottom() - row_height * 0.1;
+                    ui.painter().line_segment(
+                        [pos2(t.rect.left(), under), pos2(t.rect.right(), under)],
+                        Stroke::new(2.0 * scale, look.saved),
+                    );
                 }
             }
             *y = draw.next(*y, block_height + 10.0);
         }
-        clicked
+        action
     }
 
     fn controls(&mut self, ui: &mut egui::Ui, rect: Rect) {
@@ -2234,6 +2345,154 @@ impl SubDraw {
     }
 }
 
+struct LaidToken {
+    index: usize,
+    kind: TokenKind,
+    byte_range: std::ops::Range<usize>,
+    rect: Rect,
+    at: egui::Pos2,
+    row: usize,
+}
+
+struct DragSelection {
+    text: String,
+    word_tokens: Vec<usize>,
+    anchor: egui::Pos2,
+}
+
+enum SubAction {
+    ClickWord {
+        word: String,
+        cue: usize,
+        token: usize,
+        anchor: egui::Pos2,
+        ctrl: bool,
+    },
+    SelectPhrase {
+        text: String,
+        cue: usize,
+        tokens: Vec<(usize, usize)>,
+        anchor: egui::Pos2,
+    },
+}
+
+fn point_to_laid_index(laid: &[LaidToken], pos: egui::Pos2) -> Option<usize> {
+    if laid.is_empty() {
+        return None;
+    }
+    let mut best_row = laid[0].row;
+    let mut best_dist = f32::INFINITY;
+    let mut i = 0;
+    while i < laid.len() {
+        let row = laid[i].row;
+        let mut top = f32::INFINITY;
+        let mut bottom = f32::NEG_INFINITY;
+        while i < laid.len() && laid[i].row == row {
+            top = top.min(laid[i].rect.top());
+            bottom = bottom.max(laid[i].rect.bottom());
+            i += 1;
+        }
+        let dist = if pos.y < top {
+            top - pos.y
+        } else if pos.y > bottom {
+            pos.y - bottom
+        } else {
+            0.0
+        };
+        if dist < best_dist {
+            best_dist = dist;
+            best_row = row;
+            if dist == 0.0 {
+                break;
+            }
+        }
+    }
+
+    let row_start = laid.iter().position(|t| t.row == best_row)?;
+    let row_end = laid[row_start..]
+        .iter()
+        .position(|t| t.row != best_row)
+        .map_or(laid.len() - 1, |len| row_start + len - 1);
+
+    if pos.x <= laid[row_start].rect.left() {
+        return Some(row_start);
+    }
+    if pos.x >= laid[row_end].rect.right() {
+        return Some(row_end);
+    }
+    for (offset, t) in laid[row_start..=row_end].iter().enumerate() {
+        if pos.x >= t.rect.left() && pos.x < t.rect.right() {
+            return Some(row_start + offset);
+        }
+    }
+    Some(row_end)
+}
+
+fn select_tokens(
+    laid: &[LaidToken],
+    cue_text: &str,
+    start: egui::Pos2,
+    current: egui::Pos2,
+) -> Option<DragSelection> {
+    let a = point_to_laid_index(laid, start)?;
+    let b = point_to_laid_index(laid, current)?;
+    let mut lo = a.min(b);
+    let mut hi = a.max(b);
+
+    // Keep ellipsis runs (e.g. "...") whole when any dot of the run is reached.
+    if cue_text.get(laid[hi].byte_range.clone()) == Some(".") {
+        while hi + 1 < laid.len()
+            && laid[hi].byte_range.end == laid[hi + 1].byte_range.start
+            && cue_text.get(laid[hi + 1].byte_range.clone()) == Some(".")
+        {
+            hi += 1;
+        }
+    }
+    if cue_text.get(laid[lo].byte_range.clone()) == Some(".") {
+        while lo > 0
+            && laid[lo - 1].byte_range.end == laid[lo].byte_range.start
+            && cue_text.get(laid[lo - 1].byte_range.clone()) == Some(".")
+        {
+            lo -= 1;
+        }
+    }
+
+    let mut word_tokens = Vec::new();
+    let mut first_word: Option<&LaidToken> = None;
+    let mut last_top_row_word: Option<&LaidToken> = None;
+    for t in &laid[lo..=hi] {
+        if t.kind == TokenKind::Word {
+            word_tokens.push(t.index);
+            if first_word.is_none() {
+                first_word = Some(t);
+            }
+            if first_word.is_some_and(|fw| fw.row == t.row) {
+                last_top_row_word = Some(t);
+            }
+        }
+    }
+    if word_tokens.is_empty() {
+        return None;
+    }
+
+    let text = cue_text[laid[lo].byte_range.start..laid[hi].byte_range.end]
+        .replace('\n', " ")
+        .trim()
+        .to_owned();
+    if text.is_empty() {
+        return None;
+    }
+
+    let fw = first_word?;
+    let lw = last_top_row_word.unwrap_or(fw);
+    let anchor = pos2((fw.rect.left() + lw.rect.right()) / 2.0, fw.rect.top());
+    Some(DragSelection {
+        text,
+        word_tokens,
+        anchor,
+    })
+}
+
 pub fn wheel_steps(events: &[(egui::MouseWheelUnit, f32)], accum: &mut f32) -> i32 {
     let mut total_steps = 0;
     for &(unit, delta_y) in events {
@@ -2394,5 +2653,284 @@ mod tests {
         assert!(right_center_x > rect.center().x);
         assert!((right_center_x - left_center_x) > col_width);
         assert_eq!(col_width, (1280.0 * 0.90 - 24.0) / 2.0);
+    }
+
+    #[test]
+    fn subtitle_drag_selection_keeps_punctuation_and_highlights_only_words() {
+        let cue = "That's never pleasant, but...";
+        let tokens = gp_core::tokens::tokenize(cue, Some("en"));
+        let mut x = 100.0;
+        let laid: Vec<LaidToken> = tokens
+            .iter()
+            .enumerate()
+            .map(|(i, tok)| {
+                let piece = &cue[tok.range.clone()];
+                let w = piece.chars().count() as f32 * 10.0;
+                let rect = Rect::from_min_size(pos2(x, 500.0), vec2(w, 30.0));
+                x += w;
+                LaidToken {
+                    index: i,
+                    kind: tok.kind,
+                    byte_range: tok.range.clone(),
+                    rect,
+                    at: rect.min,
+                    row: 0,
+                }
+            })
+            .collect();
+
+        // Start inside the last character of "never" and drag to the first dot of "...".
+        let never = laid
+            .iter()
+            .find(|t| &cue[t.byte_range.clone()] == "never")
+            .unwrap();
+        let first_dot = laid
+            .iter()
+            .find(|t| &cue[t.byte_range.clone()] == ".")
+            .unwrap();
+        let sel = select_tokens(
+            &laid,
+            cue,
+            pos2(never.rect.right() - 1.0, 515.0),
+            pos2(first_dot.rect.left() + 1.0, 515.0),
+        )
+        .unwrap();
+        assert_eq!(sel.text, "never pleasant, but...");
+        let words: Vec<&str> = sel
+            .word_tokens
+            .iter()
+            .map(|idx| &cue[tokens[*idx].range.clone()])
+            .collect();
+        assert_eq!(words, vec!["never", "pleasant", "but"]);
+
+        // Dragging right-to-left from "but" to the first char of "pleasant" still includes both.
+        let pleasant = laid
+            .iter()
+            .find(|t| &cue[t.byte_range.clone()] == "pleasant")
+            .unwrap();
+        let but = laid
+            .iter()
+            .find(|t| &cue[t.byte_range.clone()] == "but")
+            .unwrap();
+        let rtl = select_tokens(
+            &laid,
+            cue,
+            pos2(but.rect.left() + 1.0, 515.0),
+            pos2(pleasant.rect.left() + 1.0, 515.0),
+        )
+        .unwrap();
+        assert_eq!(rtl.text, "pleasant, but");
+        let rtl_words: Vec<&str> = rtl
+            .word_tokens
+            .iter()
+            .map(|idx| &cue[tokens[*idx].range.clone()])
+            .collect();
+        assert_eq!(rtl_words, vec!["pleasant", "but"]);
+
+        // Starting in the space before "never" does not include "That's".
+        let sel_from_space = select_tokens(
+            &laid,
+            cue,
+            pos2(never.rect.left() - 2.0, 515.0),
+            pos2(pleasant.rect.right() - 1.0, 515.0),
+        )
+        .unwrap();
+        assert_eq!(sel_from_space.text, "never pleasant");
+
+        // Dragging only across punctuation/whitespace returns None.
+        assert!(
+            select_tokens(
+                &laid,
+                cue,
+                pos2(first_dot.rect.left(), 515.0),
+                pos2(first_dot.rect.right() + 20.0, 515.0),
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn subtitle_drag_selection_spans_wrapped_rows() {
+        let cue = "That's never pleasant, but...";
+        let tokens = gp_core::tokens::tokenize(cue, Some("en"));
+        let split_at = tokens
+            .iter()
+            .position(|t| &cue[t.range.clone()] == "pleasant")
+            .unwrap();
+        let mut x0 = 100.0;
+        let mut x1 = 100.0;
+        let laid: Vec<LaidToken> = tokens
+            .iter()
+            .enumerate()
+            .map(|(i, tok)| {
+                let row = usize::from(i >= split_at);
+                let w = cue[tok.range.clone()].chars().count() as f32 * 10.0;
+                let (x, y) = if row == 0 {
+                    let cur = x0;
+                    x0 += w;
+                    (cur, 500.0)
+                } else {
+                    let cur = x1;
+                    x1 += w;
+                    (cur, 530.0)
+                };
+                let rect = Rect::from_min_size(pos2(x, y), vec2(w, 30.0));
+                LaidToken {
+                    index: i,
+                    kind: tok.kind,
+                    byte_range: tok.range.clone(),
+                    rect,
+                    at: rect.min,
+                    row,
+                }
+            })
+            .collect();
+
+        let never = laid
+            .iter()
+            .find(|t| &cue[t.byte_range.clone()] == "never")
+            .unwrap();
+        let last = laid.last().unwrap();
+        let sel = select_tokens(&laid, cue, never.rect.center(), last.rect.center()).unwrap();
+        assert_eq!(sel.text, "never pleasant, but...");
+    }
+
+    #[test]
+    fn word_popup_actions_order_and_anki_visibility() {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+
+        let mut rects_no_anki = Vec::new();
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.set_width(340.0);
+                let res = word_popup_actions(ui, "for", false, false, false, false);
+                rects_no_anki = res.rects;
+            });
+        });
+        out.textures_delta.clear();
+        assert_eq!(
+            rects_no_anki.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+            vec!["send_to_custom_dict", "save_word", "copy_word"]
+        );
+        assert!(rects_no_anki[0].1.right() <= rects_no_anki[1].1.left());
+        assert!(rects_no_anki[1].1.right() <= rects_no_anki[2].1.left());
+
+        let mut rects_with_anki = Vec::new();
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.set_width(340.0);
+                let res = word_popup_actions(ui, "for", false, false, false, true);
+                rects_with_anki = res.rects;
+            });
+        });
+        out.textures_delta.clear();
+        assert_eq!(
+            rects_with_anki.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+            vec![
+                "send_to_custom_dict",
+                "save_word",
+                "copy_word",
+                "send_to_anki"
+            ]
+        );
+        assert!(rects_with_anki[0].1.right() <= rects_with_anki[1].1.left());
+        assert!(rects_with_anki[1].1.right() <= rects_with_anki[2].1.left());
+    }
+
+    #[test]
+    fn word_list_in_right_panel_stays_within_bounds_with_long_media_title() {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
+            ..Default::default()
+        };
+        let entries: Vec<gp_store::VocabEntry> = (0..7)
+            .map(|i| gp_store::VocabEntry {
+                id: i + 1,
+                word: gp_store::NewWord {
+                    word: format!("thought_{i}"),
+                    lang: "en".into(),
+                    translation: "мысль".into(),
+                    sentence: "-What's he in for? -They thought it was an ulcer.".into(),
+                    sentence_translation: String::new(),
+                    note: String::new(),
+                    media_title: "The.Sopranos.S01E03-Denial,Anger,Acceptance.BDRemux.8xRus.Eng.Sub"
+                        .into(),
+                    media_path: "episode.mkv".into(),
+                    pos_ms: 1000,
+                    cue_start_ms: 1000,
+                    cue_end_ms: 2000,
+                },
+                created_at: 0,
+                anki_note_id: None,
+                custom_dict_synced_at: None,
+            })
+            .collect();
+
+        let mut panel_rect = Rect::NOTHING;
+        let mut tab_rect = Rect::NOTHING;
+        let mut search_rect = Rect::NOTHING;
+        for _ in 0..4 {
+            let mut search = String::new();
+            let mut out = ctx.run_ui(raw.clone(), |ui| {
+                let max = (ui.ctx().content_rect().width() * 0.4).clamp(220.0, 620.0);
+                let resp = egui::Panel::right("sidebar")
+                    .default_size(380.0_f32.min(max))
+                    .size_range(220.0..=max)
+                    .frame(egui::Frame::NONE.fill(theme::panel()).inner_margin(12))
+                    .show(ui, |ui| {
+                        let top = ui.horizontal(|ui| {
+                            let r = ui.selectable_label(false, "Transcript");
+                            let _ = ui.selectable_label(true, "Words (7)");
+                            r.rect
+                        });
+                        tab_rect = top.inner;
+                        search_rect = ui
+                            .add(egui::TextEdit::singleline(&mut search).desired_width(f32::INFINITY))
+                            .rect;
+                        let mut action = WordCardAction::default();
+                        egui::ScrollArea::vertical()
+                            .auto_shrink(false)
+                            .show(ui, |ui| {
+                                ui.set_max_width(ui.available_width());
+                                for entry in &entries {
+                                    word_list_card(
+                                        ui,
+                                        entry,
+                                        Some("episode.mkv"),
+                                        false,
+                                        &mut action,
+                                    );
+                                }
+                            });
+                    });
+                panel_rect = resp.response.rect;
+                egui::CentralPanel::default().show(ui, |_ui| {});
+            });
+            out.textures_delta.clear();
+        }
+
+        assert!(
+            panel_rect.width() <= 381.0,
+            "sidebar panel should not bloat beyond default width: {panel_rect:?}"
+        );
+        assert!(
+            tab_rect.left() >= panel_rect.left() && tab_rect.right() <= panel_rect.right(),
+            "tab bar clipped outside panel: tab={tab_rect:?}, panel={panel_rect:?}"
+        );
+        assert!(
+            search_rect.left() >= panel_rect.left() && search_rect.right() <= panel_rect.right(),
+            "search box clipped outside panel: search={search_rect:?}, panel={panel_rect:?}"
+        );
+    }
+
+    #[test]
+    fn glosso_labels_are_renamed() {
+        assert_eq!(t(Tr::SendToCustomDict), "Send to Glosso");
+        assert_eq!(t(Tr::InCustomDict), "✔ In Glosso");
     }
 }

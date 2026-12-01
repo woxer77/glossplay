@@ -55,6 +55,14 @@ impl WordPopup {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct SubDrag {
+    pub cue: usize,
+    pub start: egui::Pos2,
+    pub current: egui::Pos2,
+    pub moved: bool,
+}
+
 #[derive(PartialEq, Clone, Copy)]
 pub enum SidebarTab {
     Transcript,
@@ -85,6 +93,7 @@ pub struct App {
     anki_probe_at: Option<Instant>,
     pub tokens: HashMap<(usize, usize), Rc<Vec<Token>>>,
     pub popup: Option<WordPopup>,
+    pub sub_drag: Option<SubDrag>,
     next_request: u64,
     pub sidebar_open: bool,
     pub sidebar_tab: SidebarTab,
@@ -262,6 +271,7 @@ impl App {
             prev_pos: 0,
             tokens: HashMap::new(),
             popup: None,
+            sub_drag: None,
             next_request: 0,
             sidebar_open: false,
             sidebar_tab: SidebarTab::Transcript,
@@ -1127,6 +1137,16 @@ impl App {
     }
 
     pub fn open_word(&mut self, word: String, cue: usize, token: usize, anchor: egui::Pos2) {
+        self.open_selection(word, cue, vec![(cue, token)], anchor);
+    }
+
+    pub fn open_selection(
+        &mut self,
+        word: String,
+        cue: usize,
+        tokens: Vec<(usize, usize)>,
+        anchor: egui::Pos2,
+    ) {
         let Some(s) = &self.session else { return };
         let Some(t) = s.primary_track() else { return };
         let c = &t.track.cues[cue];
@@ -1162,7 +1182,7 @@ impl App {
             sentence: c.text.replace('\n', " "),
             sentence_translation: s.translation_of(cue).unwrap_or_default(),
             cue: (c.start, c.end),
-            tokens: vec![(cue, token)],
+            tokens,
             word,
             anchor,
             translation,
