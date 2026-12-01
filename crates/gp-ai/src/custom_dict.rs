@@ -1,27 +1,47 @@
 use crate::{AiError, http};
+use gp_core::tokens::{TokenKind, tokenize};
 use serde::Serialize;
 use serde_json::Value;
 
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum EntryType {
+    Word,
+    Expression,
+}
+
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WordPayload<'a> {
-    pub word: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub context: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub translation: Option<&'a str>,
+    pub text: &'a str,
+    #[serde(rename = "type")]
+    pub entry_type: EntryType,
+    pub context_sentence: &'a str,
+}
+
+pub fn classify_text(text: &str, lang: Option<&str>) -> EntryType {
+    let word_count = tokenize(text.trim(), lang)
+        .into_iter()
+        .filter(|t| t.kind == TokenKind::Word)
+        .count();
+    if word_count > 1 {
+        EntryType::Expression
+    } else {
+        EntryType::Word
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct CustomDictClient {
     url: String,
-    token: Option<String>,
+    api_key: String,
 }
 
 impl CustomDictClient {
-    pub fn new(url: &str, token: Option<&str>) -> Self {
+    pub fn new(url: &str, api_key: &str) -> Self {
         CustomDictClient {
             url: url.trim().to_owned(),
-            token: token.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()),
+            api_key: api_key.trim().to_owned(),
         }
     }
 
@@ -30,42 +50,43 @@ impl CustomDictClient {
     }
 
     pub fn is_configured(&self) -> bool {
-        !self.url.is_empty()
+        !self.url.is_empty() && !self.api_key.is_empty()
     }
 
-    fn auth_header(&self) -> Option<String> {
-        self.token.as_ref().map(|t| format!("Bearer {t}"))
-    }
-
-    /// Fast reachability check.
-    pub fn probe(&self) -> Result<u16, AiError> {
-        let auth = self.auth_header();
-        let mut headers = Vec::new();
-        if let Some(ref bearer) = auth {
-            headers.push(("Authorization", bearer.as_str()));
+    fn validate(&self) -> Result<(), AiError> {
+        if self.url.is_empty() {
+            return Err(AiError::Config(
+                "Custom dictionary URL is not configured".into(),
+            ));
         }
-        http::probe_endpoint(&self.url, &headers)
+        if self.api_key.is_empty() {
+            return Err(AiError::MissingKey {
+                provider: "Custom dictionary".into(),
+            });
+        }
+        Ok(())
     }
 
-    /// Sends a word, optional context and translation to the custom dictionary endpoint.
+    fn auth_headers(&self) -> [(&str, &str); 1] {
+        [("X-API-Key", self.api_key.as_str())]
+    }
+
+    /// Sends a word or expression and its context sentence to the custom dictionary endpoint.
     pub fn send_word(
         &self,
-        word: &str,
-        context: Option<&str>,
-        translation: Option<&str>,
+        text: &str,
+        entry_type: EntryType,
+        context_sentence: &str,
     ) -> Result<(), AiError> {
+        self.validate()?;
         let payload = WordPayload {
-            word,
-            context,
-            translation,
+            text,
+            entry_type,
+            context_sentence,
         };
         let body: Value =
             serde_json::to_value(&payload).map_err(|e| AiError::BadResponse(e.to_string()))?;
-        let auth = self.auth_header();
-        let mut headers = Vec::new();
-        if let Some(ref bearer) = auth {
-            headers.push(("Authorization", bearer.as_str()));
-        }
+        let headers = self.auth_headers();
         http::post_json_empty(&self.url, &headers, &body)
     }
 }
@@ -76,48 +97,70 @@ mod tests {
     use crate::testserver::TestServer;
 
     #[test]
-    fn send_word_ac2_full_payload_with_token() {
+    fn send_word_sends_x_api_key_and_expected_json_for_word() {
         let srv = TestServer::start(vec![(200, "".into())]);
-        let client = CustomDictClient::new(&srv.url, Some("test-token"));
+        let url = format!("{}/api/words", srv.url);
+        let client = CustomDictClient::new(&url, "test-token");
+        assert!(client.is_configured());
         client
-            .send_word("apple", Some("An apple a day"), Some("яблоко"))
+            .send_word("apple", EntryType::Word, "An apple a day")
             .unwrap();
 
         let got = srv.received.lock().unwrap();
         assert_eq!(got.len(), 1);
+        assert_eq!(got[0].path, "/api/words");
         assert!(
-            got[0]
-                .headers
-                .contains("authorization: Bearer test-token\r\n")
-                || got[0]
-                    .headers
-                    .to_lowercase()
-                    .contains("authorization: bearer test-token")
+            got[0].headers.to_lowercase().contains("x-api-key: test-token\r\n"),
+            "headers were: {}",
+            got[0].headers
+        );
+        assert!(
+            !got[0].headers.to_lowercase().contains("authorization:"),
+            "unexpected authorization header: {}",
+            got[0].headers
         );
 
         let body: Value = serde_json::from_str(&got[0].body).unwrap();
-        assert_eq!(body["word"], "apple");
-        assert_eq!(body["context"], "An apple a day");
-        assert_eq!(body["translation"], "яблоко");
+        assert_eq!(body["text"], "apple");
+        assert_eq!(body["type"], "word");
+        assert_eq!(body["contextSentence"], "An apple a day");
+        assert_eq!(body.as_object().unwrap().len(), 3);
     }
 
     #[test]
-    fn send_word_accepts_204_and_empty_responses() {
+    fn send_word_sends_expression_and_accepts_204() {
         let srv = TestServer::start(vec![(204, "".into())]);
-        let client = CustomDictClient::new(&srv.url, None);
-        assert!(client.send_word("cat", None, None).is_ok());
+        let client = CustomDictClient::new(&srv.url, "my-key");
+        assert!(
+            client
+                .send_word("take care of", EntryType::Expression, "Please take care of it.")
+                .is_ok()
+        );
 
         let got = srv.received.lock().unwrap();
         let body: Value = serde_json::from_str(&got[0].body).unwrap();
-        assert_eq!(body["word"], "cat");
-        assert!(body.get("context").is_none());
-        assert!(body.get("translation").is_none());
+        assert_eq!(body["text"], "take care of");
+        assert_eq!(body["type"], "expression");
+        assert_eq!(body["contextSentence"], "Please take care of it.");
     }
 
     #[test]
-    fn probe_returns_status() {
-        let srv = TestServer::start(vec![(200, "ok".into())]);
-        let client = CustomDictClient::new(&srv.url, Some("secret"));
-        assert_eq!(client.probe().unwrap(), 200);
+    fn missing_api_key_is_rejected() {
+        let client = CustomDictClient::new("http://127.0.0.1:9999/words", "   ");
+        assert!(!client.is_configured());
+        assert_eq!(
+            client.send_word("cat", EntryType::Word, "A cat."),
+            Err(AiError::MissingKey {
+                provider: "Custom dictionary".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn classify_text_distinguishes_word_and_expression() {
+        assert_eq!(classify_text("apple", Some("en")), EntryType::Word);
+        assert_eq!(classify_text("don't", Some("en")), EntryType::Word);
+        assert_eq!(classify_text("take care of", Some("en")), EntryType::Expression);
+        assert_eq!(classify_text("look up", None), EntryType::Expression);
     }
 }

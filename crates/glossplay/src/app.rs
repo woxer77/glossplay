@@ -1366,20 +1366,17 @@ impl App {
         let Some(entry) = self.vocab.iter().find(|v| v.id == vocab_id).cloned() else {
             return;
         };
-        if self.cfg.custom_dict.url.trim().is_empty() {
+        if self.cfg.custom_dict.url.trim().is_empty()
+            || self.cfg.custom_dict.token.trim().is_empty()
+        {
             self.toast(t(Tr::CustomDictNotConfigured));
             return;
         }
         self.toast(t(Tr::CustomDictSending));
-        let token = if self.cfg.custom_dict.token.trim().is_empty() {
-            None
-        } else {
-            Some(self.cfg.custom_dict.token.clone())
-        };
         self.jobs.export_custom_dict(
             vocab_id,
             self.cfg.custom_dict.url.clone(),
-            token,
+            self.cfg.custom_dict.token.clone(),
             entry.word,
         );
     }

@@ -443,23 +443,15 @@ impl Jobs {
         &self,
         vocab_id: i64,
         url: String,
-        token: Option<String>,
+        token: String,
         word: gp_store::NewWord,
     ) {
         self.spawn(move || {
-            let client = gp_ai::custom_dict::CustomDictClient::new(&url, token.as_deref());
-            let context = if word.sentence.trim().is_empty() {
-                None
-            } else {
-                Some(word.sentence.as_str())
-            };
-            let translation = if word.translation.trim().is_empty() {
-                None
-            } else {
-                Some(word.translation.as_str())
-            };
+            let client = gp_ai::custom_dict::CustomDictClient::new(&url, &token);
+            let lang = (!word.lang.trim().is_empty()).then_some(word.lang.as_str());
+            let entry_type = gp_ai::custom_dict::classify_text(&word.word, lang);
             let result = client
-                .send_word(&word.word, context, translation)
+                .send_word(&word.word, entry_type, word.sentence.trim())
                 .map_err(|e| match e {
                     AiError::Network(ref msg) => format!("network: {msg}"),
                     AiError::Http { status: 401, .. } => "auth_401".to_string(),
@@ -994,8 +986,8 @@ mod tests {
                 if line.to_lowercase().starts_with("content-length:") {
                     content_length = line.split(':').nth(1).unwrap().trim().parse().unwrap();
                 }
-                if line.to_lowercase().starts_with("authorization:")
-                    && line.contains("Bearer testtoken123")
+                if line.to_lowercase().starts_with("x-api-key:")
+                    && line.split(':').nth(1).is_some_and(|v| v.trim() == "testtoken123")
                 {
                     auth_found = true;
                 }
@@ -1023,13 +1015,15 @@ mod tests {
         let ctx = egui::Context::default();
         let jobs = Jobs::new(ctx, store);
 
-        jobs.export_custom_dict(vocab_id, url, Some("testtoken123".into()), word_entry);
+        jobs.export_custom_dict(vocab_id, url, "testtoken123".into(), word_entry);
 
         let (request_line, auth_found, body_str) = server_thread.join().unwrap();
         assert!(request_line.starts_with("POST /api/words"));
-        assert!(auth_found, "Authorization header must be present");
-        assert!(body_str.contains("serendipity"));
-        assert!(body_str.contains("счастливая случайность"));
+        assert!(auth_found, "X-API-Key header must be present");
+        let body: serde_json::Value = serde_json::from_str(&body_str).unwrap();
+        assert_eq!(body["text"], "serendipity");
+        assert_eq!(body["type"], "word");
+        assert_eq!(body["contextSentence"], "What a serendipity!");
 
         let msg = jobs.rx.recv_timeout(Duration::from_secs(5)).unwrap();
         match msg {
@@ -1050,5 +1044,62 @@ mod tests {
             .unwrap();
         let words = jobs.store.lock().unwrap().list_words().unwrap();
         assert_eq!(words[0].custom_dict_synced_at, Some(1700000000));
+    }
+
+    #[test]
+    fn custom_dict_export_job_sends_expression_type() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://127.0.0.1:{}/api/words", addr.port());
+
+        let server_thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let mut content_length = 0;
+            loop {
+                let mut h = String::new();
+                reader.read_line(&mut h).unwrap();
+                if h.trim().is_empty() {
+                    break;
+                }
+                if h.to_lowercase().starts_with("content-length:") {
+                    content_length = h.split(':').nth(1).unwrap().trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0u8; content_length];
+            reader.read_exact(&mut body).unwrap();
+            let body_str = String::from_utf8(body).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            body_str
+        });
+
+        let store = Store::open_in_memory().unwrap();
+        let word_entry = gp_store::NewWord {
+            word: "take care of".into(),
+            lang: "en".into(),
+            sentence: "Please take care of yourself.".into(),
+            ..Default::default()
+        };
+        let vocab_id = store.save_word(&word_entry).unwrap();
+
+        let ctx = egui::Context::default();
+        let jobs = Jobs::new(ctx, store);
+        jobs.export_custom_dict(vocab_id, url, "key-expr".into(), word_entry);
+
+        let body_str = server_thread.join().unwrap();
+        let body: serde_json::Value = serde_json::from_str(&body_str).unwrap();
+        assert_eq!(body["text"], "take care of");
+        assert_eq!(body["type"], "expression");
+        assert_eq!(body["contextSentence"], "Please take care of yourself.");
+
+        let msg = jobs.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(msg, Msg::CustomDict { vocab_id: id, result: Ok(()) } if id == vocab_id));
     }
 }

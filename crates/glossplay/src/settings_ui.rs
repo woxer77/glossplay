@@ -781,9 +781,8 @@ fn words(ui: &mut egui::Ui, form: &Form, draft: &mut Config) {
         );
     });
     form.row(ui, t(Tr::CustomDictTokenRow), None, |ui| {
-        form.text(ui, &mut draft.custom_dict.token, "");
+        form.secret(ui, &mut draft.custom_dict.token);
     });
-    crate::custom_dict_ui::section(ui, form, draft);
 }
 
 fn player(ui: &mut egui::Ui, form: &Form, draft: &mut Config) {
